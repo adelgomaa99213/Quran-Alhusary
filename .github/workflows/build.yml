@@ -1,8 +1,5 @@
 name: Build Public Release (Full + Lite)
 
-# تشغيل واحد يبني نسختين وينشرهما في GitHub Releases:
-#   Al-Firdaws-Quran-Full.apk  : الصوت مدمج داخل التطبيق (~340MB)، يعمل بلا إنترنت فور التثبيت
-#   Al-Firdaws-Quran-Lite.apk  : خفيف (~3MB) + QuranAudio-Husary.zip يُستورد من الإعدادات
 on:
   push:
     branches: [ main, master ]
@@ -37,7 +34,6 @@ jobs:
       WITH_AUDIO: ${{ github.event_name == 'push' || inputs.with_audio }}
       INSTALL_TEST: ${{ github.event_name == 'push' || inputs.install_test }}
       BUILD_TYPE: ${{ inputs.build_type || 'debug' }}
-      # اختياري (Settings ▸ Secrets and variables ▸ Actions ▸ Variables): بصمة SHA-256 لشهادة النسخة المثبّتة
       EXPECTED_CERT_SHA256: ${{ vars.EXPECTED_CERT_SHA256 }}
 
     steps:
@@ -57,20 +53,15 @@ jobs:
             rm -rf _unz && mkdir -p _unz
             unzip -q -o "$ZIP" -d _unz
             rm -rf _unz/__MACOSX
-            SETTINGS="$(find _unz -maxdepth 8 \( -name settings.gradle.kts -o -name settings.gradle \) -print \
-
-              | awk '{ print gsub("/","/") " " $0 }' | sort -n | head -1 | cut -d' ' -f2-)"
+            SETTINGS="$(find _unz -maxdepth 8 \( -name settings.gradle.kts -o -name settings.gradle \) -print | awk '{ print gsub("/","/") " " $0 }' | sort -n | head -1 | cut -d' ' -f2-)"
             [ -n "$SETTINGS" ] || { echo "::error::لم أجد settings.gradle(.kts) داخل $ZIP"; exit 1; }
             SRC="$(dirname "$SETTINGS")"
             echo "جذر المشروع داخل الأرشيف: $SRC"
             rsync -a --exclude='.github' --exclude='.git' "$SRC"/ ./
             rm -rf _unz
           fi
-          # مشروع مفكوك داخل مجلد فرعي (بلا zip): انقله إلى الجذر
           if [ ! -f settings.gradle.kts ] && [ ! -f settings.gradle ]; then
-            SETTINGS="$(find . -maxdepth 4 \( -name settings.gradle.kts -o -name settings.gradle \) -not -path './.git/*' -not -path './.github/*' -print \
-
-              | awk '{ print gsub("/","/") " " $0 }' | sort -n | head -1 | cut -d' ' -f2- || true)"
+            SETTINGS="$(find . -maxdepth 4 \( -name settings.gradle.kts -o -name settings.gradle \) -not -path './.git/*' -not -path './.github/*' -print | awk '{ print gsub("/","/") " " $0 }' | sort -n | head -1 | cut -d' ' -f2- || true)"
             if [ -n "$SETTINGS" ]; then
               SRC="$(dirname "$SETTINGS")"
               echo "المشروع داخل مجلد فرعي: $SRC — يُنقل إلى الجذر"
@@ -85,7 +76,7 @@ jobs:
       - name: 3. قراءة الإصدار ومعرّف التطبيق
         shell: bash
         run: |
-          set +o pipefail   # ls/grep تُرجعان 2 عند ملف غير موجود وهذا طبيعي هنا
+          set +o pipefail
           VN=""; VC=""
           if [ -f version.properties ]; then
             VN="$(grep -E '^VERSION_NAME=' version.properties | cut -d= -f2- | tr -d '\r[:space:]')"
@@ -123,7 +114,7 @@ jobs:
         id: tc
         shell: bash
         run: |
-          set +o pipefail   # grep يُرجع 1/2 عند عدم وجود ملف/تطابق وهذا طبيعي هنا
+          set +o pipefail
           AGP="$(grep -hoE 'com\.android\.application"\) version "[0-9]+\.[0-9]+' build.gradle.kts build.gradle 2>/dev/null | grep -oE '[0-9]+\.[0-9]+$' | head -1)"
           case "$AGP" in
             8.5|8.6) G=8.7 ;;
@@ -158,8 +149,7 @@ jobs:
             done
             printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > release.keystore
             [ -s release.keystore ] || { echo "::error::فشل فك KEYSTORE_BASE64"; exit 1; }
-            keytool -list -v -keystore release.keystore -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" > /tmp/keytool.txt 2>&1 \
-              || { head -10 /tmp/keytool.txt; echo "::error::تعذّر فتح الـ keystore"; rm -f release.keystore; exit 1; }
+            keytool -list -v -keystore release.keystore -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" > /tmp/keytool.txt 2>&1 || { head -10 /tmp/keytool.txt; echo "::error::تعذّر فتح الـ keystore"; rm -f release.keystore; exit 1; }
             grep -qi 'Android Debug' /tmp/keytool.txt && { echo "::error::هذا مفتاح debug وليس مفتاح إصدار"; rm -f release.keystore; exit 1; }
             echo "KEYSTORE_PATH=$GITHUB_WORKSPACE/release.keystore" >> "$GITHUB_ENV"
             grep -m1 'SHA256:' /tmp/keytool.txt
@@ -213,3 +203,18 @@ jobs:
             exit 1
           fi
 
+      - name: 13. تجهيز حزمة الصوت المنفصلة
+        if: env.WITH_AUDIO == 'true'
+        shell: bash
+        run: |
+          mkdir -p dist
+          (cd app/src/main/assets/audio && zip -q -0 -r "$GITHUB_WORKSPACE/dist/QuranAudio-Husary.zip" . -i '*.opus')
+          unzip -tq dist/QuranAudio-Husary.zip
+          ZN=$(unzip -l dist/QuranAudio-Husary.zip | grep -c '\.opus$' || true)
+          echo "ملفات opus في الحزمة: $ZN"
+          [ "$ZN" -ge 6174 ] || { echo "::error::الحزمة ناقصة ($ZN)"; exit 1; }
+          ls -lh dist/QuranAudio-Husary.zip
+
+      - name: 14. تجهيز سكريبتات البناء والفحص
+        shell: bash
+        run: |
